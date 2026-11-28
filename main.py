@@ -23,8 +23,8 @@ from sklearn.model_selection import StratifiedKFold
 from src.data import load_data
 from src.preprocessing import clean_dataset, drop_duplicate_rows, split_features_target, split_dev_test
 from src.model import build_pipeline
-from src.evaluate import (build_scorers, cross_validate_pipeline, cv_report, oof_classification_report,
-                          fairness_report)
+from src.evaluate import (anomaly_report, build_scorers, cross_validate_pipeline, cv_report,
+                          oof_classification_report, fairness_report)
 from src.tuning import tune_pipeline, nested_cross_validate, tuning_report
 from src.results import save_run, save_scores
 from src.predict import predict_new
@@ -141,6 +141,8 @@ def main(config_path: str = None):
             all_features = pipeline.named_steps["anomaly"].get_feature_names_out(all_features)
         kept = pipeline.named_steps["select"].get_feature_names_out(all_features)
         refit += f"\nFeatures kept: {len(kept)} of {len(all_features)}: {', '.join(kept)}"
+    if "anomaly" in pipeline.named_steps:
+        refit += "\n" + anomaly_report(pipeline, X_dev, y_dev)
     if config.get("predict"):
         predictions_path = predict_new(pipeline, config, list(X_dev.columns))
         refit += f"\nPredictions for {config['predict']['path']}: {predictions_path}"

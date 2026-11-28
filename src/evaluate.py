@@ -125,3 +125,31 @@ def fairness_report(y_true, oof_proba, extras: pd.DataFrame, sensitive_attr: str
             lines.append(f"    {group:<20s} FPR = {fpr:.2f}  (n={len(negatives)})")
         lines.append("")
     return "\n".join(lines)
+
+
+def anomaly_report(pipeline, X, y, n_top: int = 5, top_share: float = 0.05) -> str:
+    """
+    Who the fitted anomaly detector flags, on the rows it was fitted on: the `n_top` most
+    unusual rows (original values, target and score), and the target rate among the most
+    unusual `top_share` of rows against the rest. Reads only, so it doesn't change the model.
+    For LOF, the training rows are scored without counting each row as its own neighbour.
+    """
+    detector = pipeline.named_steps["anomaly"]
+    if detector.method == "lof":
+        scores = -detector.detector_.negative_outlier_factor_
+    else:
+        scores = detector.transform(pipeline.named_steps["prep"].transform(X))[:, -1]
+    scores = pd.Series(scores, index=X.index, name="anomaly_score")
+    y = pd.Series(np.asarray(y), index=X.index)
+    cut = scores.quantile(1 - top_share)
+    top, rest = y[scores >= cut], y[scores < cut]
+    lines = [f"Anomaly scores ({detector.method}) on the {len(X)} rows the final model was fitted on",
+             f"  score: median {scores.median():.3f}, 95th percentile {cut:.3f}, max {scores.max():.3f}",
+             f"  target rate: most unusual {top_share:.0%} ({len(top)} rows) {top.mean():.2f}, "
+             f"the rest {rest.mean():.2f}",
+             f"  {n_top} most unusual rows:"]
+    shown = X.loc[scores.nlargest(n_top).index].copy()
+    shown.insert(0, "anomaly_score", scores.loc[shown.index].round(3))
+    shown["target"] = y.loc[shown.index]
+    lines.append(shown.to_string())
+    return "\n".join(lines) + "\n"

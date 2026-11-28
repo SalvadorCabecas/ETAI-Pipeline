@@ -426,3 +426,25 @@ python predict.py data/compas_new_people.csv predictions.csv
 ```
 
 It cleans the file with the same rules as training, without removing duplicates, and writes one row per input row: `id`, `probability` (of reoffending) and `prediction` (1 if the probability is at least 0.5). The check gives 20 rows in and 20 rows out: the `?` in `priors_count` and the missing age are filled by the saved imputer, the unseen charge degree `"X"` doesn't crash the encoder, and the same person entered twice gets the same prediction twice. I added a `--config` option (default `config.yaml`), so the Adult model, saved to its own `models/model_adult.joblib`, can be used the same way: `python predict.py data/adult_new.csv predictions_adult.csv --config config_adult.yaml` gives 2,000 rows.
+
+### Week 11: anomaly scores
+
+**Runs.** COMPAS, untuned XGBoost, the same 5 folds for every run; only `anomaly.method` changes (and `n_neighbors` in the last two LOF runs). Every config is in `experiments/week11/`, e.g. `python main.py experiments/week11/sel_off_lof_k60.yaml`; they write to their own scoreboard, `results/runs_w11.csv`. Corrected paired t-test against `none` with the same selection setting.
+
+| Feature selection | `anomaly.method` | ROC-AUC | vs none: mean diff | Folds won | p |
+|---|---|---|---|---|---|
+| on (`min_votes 2`) | `none` | 0.721 ± 0.013 | | | |
+| on | `isolation_forest` | 0.714 ± 0.013 | -0.0069 | 1/5 | 0.27 |
+| on | `lof` (`n_neighbors` 20) | 0.715 ± 0.017 | -0.0059 | 1/5 | 0.21 |
+| off | `none` | 0.724 ± 0.017 | | | |
+| off | `isolation_forest` | 0.720 ± 0.015 | -0.0036 | 1/5 | 0.29 |
+| off | `lof` (`n_neighbors` 20) | 0.717 ± 0.017 | -0.0067 | 0/5 | 0.004 |
+| off | `lof` (`n_neighbors` 60) | 0.722 ± 0.015 | -0.0023 | 2/5 | 0.70 |
+| off | `lof` (`n_neighbors` 100) | 0.722 ± 0.019 | -0.0015 | 1/5 | 0.53 |
+
+**Who gets flagged.** I added `anomaly_report()` to `src/evaluate.py`: when an anomaly method is on, the run report now shows the score distribution on the rows the final model was fitted on, the reoffending rate of the most unusual 5% against the rest, and the 5 most unusual people with their original values.
+
+- Isolation Forest: median score 0.42, 95th percentile 0.56, maximum 0.73, so most people sit below the 0.5 that the theory calls ordinary. The most unusual 5% reoffend more often (0.58 against 0.44), and the top rows are people with long histories: a 37-year-old with 23 priors and 14 juvenile offences, a 34-year-old with 21 priors. These are rare combinations, but they are real people, and the model already sees `priors_count` and the juvenile counts.
+- LOF with the default `n_neighbors` 20: the score explodes (maximum 14.3, against a median of 1.02), and the top rows are ordinary people, e.g. two identical 21-year-olds with 1 prior and a misdemeanour. The cause is the warning in the config: in the development set the largest group of identical people has 48 rows (several have 35), so with 20 neighbours a point's whole neighbourhood can sit at distance 0 and the density ratio blows up. With 60 neighbours (more than 48) the maximum drops to 9.0, the most unusual 5% reoffend at 0.65 against 0.44, and the score loss is no longer significant (p = 0.70).
+
+**Decision.** I keep `anomaly.method: none`. No anomaly setting beats the model without it in more than 2 of 5 folds, and LOF with 20 neighbours is significantly worse (p = 0.004). The score adds nothing because what makes a COMPAS row unusual is an extreme count of prior or juvenile offences, and a boosted tree can already split on those values directly; with selection on, the `VoteSelector` keeps only `age` and `priors_count` in the final model, so `anomaly_score` is dropped anyway. The anomaly score is still useful as a check, not as a feature: it finds the extreme histories worth looking at, and the LOF run showed that `n_neighbors` must be larger than the largest group of identical rows (here 48), otherwise the method flags duplicates instead of anomalies. None of these people are removed, for the same reason as in the README: a deployed model can't delete a person.
