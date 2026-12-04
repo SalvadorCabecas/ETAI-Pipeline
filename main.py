@@ -27,6 +27,7 @@ from src.evaluate import (anomaly_report, build_scorers, cross_validate_pipeline
                           oof_classification_report, fairness_report)
 from src.tuning import tune_pipeline, nested_cross_validate, tuning_report
 from src.results import save_run, save_scores
+from src.splits import DateSplits, time_dev_test_split
 from src.predict import predict_new
 
 
@@ -49,15 +50,33 @@ def main(config_path: str = None):
     X, y, extras = split_features_target(df_clean, config["data"], mnar_sources)
 
     # From here on, every decision uses the development set only; the test set stays locked.
-    X_dev, X_test, y_dev, y_test, extras_dev, extras_test = split_dev_test(
-        X, y, extras,
-        test_size=config["test_set"]["size"],
-        random_state=config["test_set"]["random_state"],
-    )
+    # Data with dates (data.date_column): the test set is the most recent period and the folds are
+    # time-ordered, with a gap of the label's horizon in days (cv.type: time).
+    date_column = config["data"].get("date_column")
+    dates = df_clean[date_column] if date_column else None
+    if config["test_set"].get("type") == "time":
+        X_dev, X_test, y_dev, y_test, extras_dev, extras_test = time_dev_test_split(
+            X, y, extras, dates, test_size=config["test_set"]["size"],
+            gap_days=config["test_set"].get("gap_days", 0),
+        )
+    else:
+        X_dev, X_test, y_dev, y_test, extras_dev, extras_test = split_dev_test(
+            X, y, extras,
+            test_size=config["test_set"]["size"],
+            random_state=config["test_set"]["random_state"],
+        )
     cv_config = config["cv"]
-    shuffle = cv_config.get("shuffle", True)
-    cv = StratifiedKFold(n_splits=cv_config["n_splits"], shuffle=shuffle,
-                         random_state=cv_config.get("random_state") if shuffle else None)
+    time_cv = cv_config.get("type") == "time"
+    if time_cv:
+        if dates is None:
+            raise ValueError("cv.type: time needs data.date_column in the config.")
+        cv = DateSplits(dates, n_splits=cv_config["n_splits"], gap_days=cv_config.get("gap_days", 0))
+        cv_label = f"time-ordered, gap {cv_config.get('gap_days', 0)} days"
+    else:
+        shuffle = cv_config.get("shuffle", True)
+        cv = StratifiedKFold(n_splits=cv_config["n_splits"], shuffle=shuffle,
+                             random_state=cv_config.get("random_state") if shuffle else None)
+        cv_label = "stratified" + (", shuffled" if shuffle else "")
     metrics = cv_config["metrics"]
     selection_metric = cv_config["selection_metric"]
     scorers = build_scorers(metrics)
@@ -67,7 +86,7 @@ def main(config_path: str = None):
     anomaly_config = config.get("anomaly") or {}
     anomaly_method = anomaly_config.get("method", "none")
     print(f"Model: {model_type}   |   selection metric: {selection_metric}   |   "
-          f"{cv_config['n_splits']}-fold CV   |   feature selection: "
+          f"{cv_config['n_splits']}-fold CV ({cv_label})   |   feature selection: "
           f"{'min_votes ' + str(selection_config.get('min_votes', 2)) if selection_enabled else 'off'}   |   "
           f"numeric imputer: {config['preprocessing'].get('imputation', {}).get('numeric_strategy', 'median')}   |   "
           f"anomaly score: {anomaly_method}")
@@ -104,7 +123,9 @@ def main(config_path: str = None):
         n_trials = tuning_config["n_trials"]
         tuning_seed = tuning_config["random_state"]
         optuna.logging.set_verbosity(optuna.logging.WARNING)
-        inner_cv = StratifiedKFold(n_splits=tuning_config["n_splits"], shuffle=True, random_state=tuning_seed)
+        inner_cv = (DateSplits(dates, n_splits=tuning_config["n_splits"], gap_days=cv_config.get("gap_days", 0))
+                    if time_cv else
+                    StratifiedKFold(n_splits=tuning_config["n_splits"], shuffle=True, random_state=tuning_seed))
 
         # Honest estimate on the same outer folds; its out-of-fold probabilities feed the reports.
         print(f"\nTuning ({n_trials} trials, nested CV) ... this takes a while", flush=True)
@@ -130,8 +151,9 @@ def main(config_path: str = None):
     for name in metrics:
         print(f"  {name:<18s} {final_scores[name].mean():.3f} ± {final_scores[name].std(ddof=1):.3f}")
     report += "\n\n" + oof_classification_report(y_dev, oof_proba)
-    report += "\n" + fairness_report(y_dev, oof_proba, extras_dev, sensitive_attr=config["data"]["sensitive_attr"],
-                                     benchmark=config["data"].get("benchmark"))
+    if config["data"].get("sensitive_attr"):
+        report += "\n" + fairness_report(y_dev, oof_proba, extras_dev, sensitive_attr=config["data"]["sensitive_attr"],
+                                         benchmark=config["data"].get("benchmark"))
 
     pipeline.fit(X_dev, y_dev)
     refit = f"Final model: {model_type} refit on all {len(X_dev)} development rows."
@@ -151,7 +173,7 @@ def main(config_path: str = None):
     row = {"run": run, "data": config["data"]["path"], "model": model_type, "tuned": tuning_enabled,
            "encoder": config["preprocessing"]["encoder"], "scaler": config["preprocessing"]["scaler"],
            "imputer": config["preprocessing"].get("imputation", {}).get("numeric_strategy", "median"),
-           "anomaly": anomaly_method,
+           "anomaly": anomaly_method, "cv": cv_label,
            "feature_selection": (f"min_votes {pipeline.named_steps['select'].min_votes}" if selection_enabled else "off"),
            "params": str(config["model"].get("params")), "tuned_params": str(study.best_params) if tuning_enabled else "",
            "metric": selection_metric, "mean": final_scores["validation"].mean(),

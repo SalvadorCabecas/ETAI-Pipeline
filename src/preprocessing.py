@@ -108,7 +108,7 @@ def split_features_target(df: pd.DataFrame, data_config: dict, mnar_indicator_so
     audit next to the model (COMPAS's own score). On label-free data `y` is None.
     """
     target = data_config["target"]
-    sensitive_attr = data_config["sensitive_attr"]
+    sensitive_attr = data_config.get("sensitive_attr")           # optional: data with no group to audit
     drop_columns = data_config.get("drop_columns", [])
 
     df = add_missingness_indicators(df, mnar_indicator_sources)
@@ -118,7 +118,7 @@ def split_features_target(df: pd.DataFrame, data_config: dict, mnar_indicator_so
     extras_cols = [c for c in [sensitive_attr, benchmark_col] if c and c in df.columns]
     extras = df[extras_cols].copy() if extras_cols else None
 
-    always_drop = set(drop_columns) | {target, sensitive_attr}
+    always_drop = set(drop_columns) | {target, sensitive_attr, data_config.get("date_column")}
     feature_cols = [c for c in df.columns if c not in always_drop]
     return df[feature_cols], y, extras
 

@@ -33,8 +33,8 @@ def cross_validate_pipeline(pipeline, X, y, cv, scorers: dict, selection_metric:
       - fold_scores: one row per fold with the validation score of every metric, plus the
         train score and train-validation gap of `selection_metric`;
       - oof_proba: out-of-fold probability of the positive class for every row, from the
-        fold model that did not train on it. `cv` must be a partition (each row validated
-        exactly once).
+        fold model that did not train on it. With time-ordered folds the first block is never
+        validated, and its rows stay NaN.
     """
     scores = cross_validate(pipeline, X, y, cv=cv, scoring=scorers, return_train_score=True,
                             return_estimator=True, return_indices=True, n_jobs=n_jobs)
@@ -45,7 +45,7 @@ def cross_validate_pipeline(pipeline, X, y, cv, scorers: dict, selection_metric:
     for name in scorers:
         fold_scores[name] = scores[f"test_{name}"]
 
-    oof_proba = np.empty(len(X))
+    oof_proba = np.full(len(X), np.nan)
     for model, val_idx in zip(scores["estimator"], scores["indices"]["test"]):
         oof_proba[val_idx] = model.predict_proba(X.iloc[val_idx])[:, 1]
     return fold_scores, oof_proba
@@ -83,7 +83,12 @@ def corrected_paired_test(scores_a, scores_b, test_train_ratio: float) -> dict:
 
 
 def oof_classification_report(y_true, oof_proba, threshold: float = 0.5) -> str:
-    """Confusion matrix and classification report of the out-of-fold predictions, as text."""
+    """
+    Confusion matrix and classification report of the out-of-fold predictions, as text.
+    Rows without an out-of-fold prediction (NaN: the first block of time-ordered folds) are left out.
+    """
+    has_pred = ~np.isnan(oof_proba)
+    y_true, oof_proba = np.asarray(y_true)[has_pred], oof_proba[has_pred]
     y_pred = (oof_proba >= threshold).astype(int)
     cm = pd.DataFrame(confusion_matrix(y_true, y_pred), index=["true 0", "true 1"],
                       columns=["predicted 0", "predicted 1"])
@@ -105,6 +110,7 @@ def fairness_report(y_true, oof_proba, extras: pd.DataFrame, sensitive_attr: str
     df[sensitive_attr] = df[sensitive_attr].astype(object).fillna("unknown")
     df["y_true"] = pd.Series(y_true).values
     df["y_pred_model"] = (oof_proba >= threshold).astype(int)
+    df = df[~np.isnan(np.asarray(oof_proba, dtype=float))]       # rows never validated (time-ordered folds)
     scores = [("Our model", "y_pred_model")]
     if benchmark and benchmark.get("column") in df.columns:
         df["y_pred_benchmark"] = (~df[benchmark["column"]].isin(benchmark.get("negative_values", []))).astype(int)
