@@ -448,3 +448,36 @@ It cleans the file with the same rules as training, without removing duplicates,
 - LOF with the default `n_neighbors` 20: the score explodes (maximum 14.3, against a median of 1.02), and the top rows are ordinary people, e.g. two identical 21-year-olds with 1 prior and a misdemeanour. The cause is the warning in the config: in the development set the largest group of identical people has 48 rows (the next two have 35), so with 20 neighbours a point's whole neighbourhood can sit at distance 0 and the density ratio blows up. With 60 neighbours (more than 48) the maximum drops to 9.0, the most unusual 5% reoffend at 0.65 against 0.44, and the score loss is no longer significant (p = 0.70).
 
 **Decision.** I keep `anomaly.method: none`. No anomaly setting beats the model without it in more than 2 of 5 folds, and LOF with 20 neighbours is significantly worse (p = 0.004). The score adds nothing because what makes a COMPAS row unusual is an extreme count of prior or juvenile offences, and a boosted tree can already split on those values directly; with selection on, the `VoteSelector` keeps only `age` and `priors_count` in the final model, so `anomaly_score` is dropped anyway. The anomaly score is still useful as a check, not as a feature: it finds the extreme histories worth looking at, and the LOF run showed that `n_neighbors` must be larger than the largest group of identical rows (here 48), otherwise the method flags duplicates instead of anomalies. None of these people are removed, for the same reason as in the README: a deployed model can't delete a person.
+
+### Week 12: data with dates (Beijing PM2.5)
+
+COMPAS has no dates, so I added time-aware evaluation to the pipeline and tested it on the data from the week 12 notebook: one row per day in Beijing (2010-2014), and the target is whether any of the next 7 days will be unhealthy (daily mean PM2.5 above 150). `python data/build_beijing_daily.py` builds the daily file from the hourly readings, then `python main.py config_beijing.yaml`.
+
+**What changed in the code.**
+
+| Change | Where |
+|---|---|
+| `DateSplits`: time-ordered folds on dates. Each fold trains only on days before its validation block, minus a gap in days, and it works on subsets too, so the inner folds of nested CV are time-ordered as well | `src/splits.py` |
+| `time_dev_test_split`: the locked test set is the most recent 20% of days, with the same gap before it | `src/splits.py` |
+| New config keys: `data.date_column`, `cv.type: time`, `cv.gap_days`, `test_set.type: time`; the run prints the kind of CV and the scoreboard saves it (`cv` column) | `main.py` |
+| The first time block is never validated, so out-of-fold predictions start as NaN and the reports skip those rows | `src/evaluate.py`, `src/tuning.py` |
+| `sensitive_attr` is optional (this data has no group to audit) and the date column is never a feature | `src/preprocessing.py`, `main.py` |
+
+COMPAS runs exactly as before: `experiments/week11/sel_off_none.yaml` still gives 0.724.
+
+**Honest setup.** Development set: 1 Jan 2010 to 18 Dec 2013 (1,448 days); test set: 26 Dec 2013 to 24 Dec 2014 (364 days, locked); the 7 days in between are dropped, because their labels look into the test period. 5 folds of about 8 months each; the first fold trains on 235 days and the last on 1,200. Features are the day's weather and PM2.5, the wind direction, and `pm25_prev7`, the mean of the 7 days *before* today (`shift(1).rolling(7)`).
+
+**What each leak is worth.** ROC-AUC, mean ± std over the 5 folds; every config is in `experiments/week12/`.
+
+| Evaluation | Logistic regression | XGBoost |
+|---|---|---|
+| Time-ordered, 7-day gap (honest) | 0.612 ± 0.069 | 0.586 ± 0.075 |
+| Time-ordered, no gap | 0.608 ± 0.071 | 0.592 ± 0.085 |
+| Shuffled stratified 5-fold | 0.676 ± 0.038 | 0.697 ± 0.039 |
+| Honest folds + centred 7-day window (3 days after today) | 0.742 ± 0.054 | 0.686 ± 0.078 |
+
+The centred window is the biggest leak: +0.130 for logistic regression, because it averages three future days, which are part of the label. Shuffling the folds adds +0.064 and +0.111, and it also flips the ranking: shuffled CV says XGBoost is better, honest CV says logistic regression is (0.612 vs 0.586, 3 of 5 folds, p = 0.50). Neighbouring days are almost copies, so with shuffled folds XGBoost is scored on days it has nearly seen. Its train-validation gap of +0.40 on the honest folds shows how much it memorises. The 7-day gap barely matters here (7 rows per fold); with a 90-day horizon it would remove 90 days of training rows per fold.
+
+**Month as a feature.** Logistic regression with `month`: 0.704 with shuffled folds (+0.028), but 0.577 with honest folds (-0.035, 4 of 5 folds, p = 0.61), and the train-validation gap goes from +0.065 to +0.188. With 8-month blocks, the months in a validation block were only seen in earlier years, so the model learns one year's seasonal pattern and it doesn't repeat. The difference isn't significant, but month only looks useful when the evaluation leaks, so I left it out.
+
+**Decision.** `config_beijing.yaml` uses logistic regression without `month`: 0.612 ± 0.069 on the honest folds. It's a low score, but it's the one that would hold in production: predicting a bad week from today's weather is hard. The shuffled 0.70 is a number this model would never reach in real use. For any data with dates, the pipeline now only needs `date_column`, `cv.type: time` and `gap_days` set to the label's horizon.
